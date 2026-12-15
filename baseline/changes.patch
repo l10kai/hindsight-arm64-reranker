@@ -1,0 +1,286 @@
+--- a/cross_encoder.py
++++ b/cross_encoder.py
+@@ -257,6 +257,152 @@
+         )
+ 
+ 
++def _token_batches(tokenizer, pairs, batch_size, *, distribute=False):
++    """Minimize padded work, not the size or length of the candidate set."""
++    lengths = tokenizer(
++        [q for q, _ in pairs], [d for _, d in pairs],
++        padding=False, truncation=False, return_length=True, return_attention_mask=False,
++    )["length"]
++    order = sorted(range(len(pairs)), key=lengths.__getitem__)
++    cost = [0.0]
++    previous = []
++    for end in range(1, len(order) + 1):
++        width = lengths[order[end - 1]]
++        # Linear projections + attention; charge a small fixed per-call overhead.
++        work = width * (1 + width / 3000)
++        value, start = min(
++            (cost[i] + (end - i) * work + 40, i)
++            for i in range(max(0, end - batch_size), end)
++        )
++        cost.append(value)
++        previous.append(start)
++    end = len(order)
++    batches = []
++    while end:
++        start = previous[end - 1]
++        if distribute:
++            # Issue the most expensive batches first to balance all four cores.
++            width = lengths[order[end - 1]]
++            batches.append(((end - start) * width * (3000 + width), order[start:end]))
++        else:
++            yield order[start:end]
++        end = start
++    if distribute:
++        for _, batch in sorted(batches, key=lambda item: -item[0]):
++            yield batch
++
++
++def _window_sdpa(module, query, key, value, attention_mask, **kwargs):
++    """Tile local attention without changing RoPE positions, padding or visible keys."""
++    import torch
++    from transformers.integrations.sdpa_attention import sdpa_attention_forward
++
++    length = query.size(2)
++    if (length < 384 or module.training or attention_mask is None
++            or attention_mask.dtype != torch.bool or attention_mask.shape[-2:] != (length, length)):
++        return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
++    radius = module.sliding_window
++    out = query.new_empty((query.size(0), length, query.size(1), query.size(3)))
++    for start in range(0, length, 128):
++        end = min(length, start + 128)
++        left, right = max(0, start - radius), min(length, end + radius)
++        mask = attention_mask[..., start:end, :]
++        # The pinned ModernBERT mask is banded. Never drop additional visible keys.
++        if (left and mask[..., :left].any()) or (right < length and mask[..., right:].any()):
++            return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
++        out[:, start:end], _ = sdpa_attention_forward(
++            module, query[:, :, start:end], key[:, :, left:right], value[:, :, left:right],
++            mask[..., left:right], **kwargs,
++        )
++    return out, None
++
++
++def _install_gate(classifier):
++    """Use the pinned model's FP32 tanh GELU and multiply in a single pass."""
++    import ctypes as C
++    import torch
++    from pathlib import Path
++
++    if classifier.config.intermediate_size != 1152 or classifier.config.hidden_activation != "gelu_pytorch_tanh":
++        raise RuntimeError("Unexpected hs-rerank-1 MLP")
++    gelu_gate = C.CDLL(str(Path(__file__).with_name("gate.so"))).gelu_gate
++    gelu_gate.argtypes = C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p
++    gelu_gate.restype = None
++    tanh4 = C.CDLL("libmvec.so.1")._ZGVnN4v_tanhf
++
++    class GatedMLP(torch.nn.Module):
++        def __init__(self, mlp):
++            super().__init__()
++            self.mlp = mlp
++
++        def forward(self, hidden_states):
++            if self.training or torch.is_grad_enabled():
++                return self.mlp(hidden_states)
++            x = self.mlp.Wi(hidden_states)
++            if (x.device.type != "cpu" or x.dtype != torch.float32
++                    or not x.is_contiguous() or x.size(-1) != 2304):
++                raise RuntimeError("Invalid input layout for the A1 FP32 gate")
++            y = x.new_empty((*x.shape[:-1], 1152))
++            gelu_gate(x.data_ptr(), y.data_ptr(), x.numel() // 2304, tanh4)
++            return self.mlp.Wo(y)
++
++    for layer in classifier.model.layers:
++        layer.mlp = GatedMLP(layer.mlp).eval()
++
++
++def _install_cls_tail(classifier):
++    """Specialize only the last two inference blocks of the pinned CLS reranker."""
++    import torch
++    from transformers.models.modernbert.modeling_modernbert import rotate_half
++
++    class ReadoutBlock(torch.nn.Module):
++        def __init__(self, layer, outputs):
++            super().__init__()
++            self.layer = layer
++            self.attention_type = layer.attention_type
++            self.outputs = outputs
++
++        def forward(self, hidden, attention_mask, position_embeddings, **kwargs):
++            if self.training or torch.is_grad_enabled():
++                return self.layer(hidden, attention_mask, position_embeddings, **kwargs)
++
++            layer = self.layer
++            attn = layer.attn
++            batch, length, dim = hidden.shape
++            rows = min(length, self.outputs)
++            # The global block still consumes ALL keys and values. The final
++            # local layer must not see any key outside the prefix it received.
++            mask = attention_mask
++            if mask is not None:
++                if mask.size(-1) > length and (mask.dtype != torch.bool or mask[..., :rows, length:].any()):
++                    raise RuntimeError("CLS mask reaches beyond the readout window")
++                mask = mask[..., :rows, :length]
++            cos, sin = (x[:, None, :length] for x in position_embeddings)
++            normalized = layer.attn_norm(hidden)
++            weights = attn.Wqkv.weight
++            q = torch.nn.functional.linear(normalized[:, :rows], weights[:dim])
++            kv = torch.nn.functional.linear(normalized, weights[dim:])
++            q = q.view(batch, rows, -1, attn.head_dim).transpose(1, 2)
++            k, v = kv.view(batch, length, 2, -1, attn.head_dim).transpose(1, 3).unbind(2)
++            q = q * cos[:, :, :rows] + rotate_half(q) * sin[:, :, :rows]
++            k = k * cos + rotate_half(k) * sin
++            output = torch.nn.functional.scaled_dot_product_attention(
++                q, k, v, attn_mask=mask, scale=attn.head_dim ** -0.5,
++            )
++            hidden = hidden[:, :rows] + attn.Wo(output.transpose(1, 2).reshape(batch, rows, dim))
++            return hidden + layer.mlp(layer.mlp_norm(hidden))
++
++    layers = classifier.model.layers
++    global_block, local_block = layers[-2], layers[-1]
++    if (classifier.config.classifier_pooling != "cls"
++            or global_block.attention_type != "full_attention"
++            or local_block.attention_type != "sliding_attention"
++            or any(block.attn.Wqkv.bias is not None for block in (global_block, local_block))):
++        raise RuntimeError("Unexpected hs-rerank-1 readout configuration")
++    layers[-2] = ReadoutBlock(global_block, local_block.attn.sliding_window).eval()
++    layers[-1] = ReadoutBlock(local_block, 1).eval()
++
++
+ class LocalSTCrossEncoder(CrossEncoderModel):
+     """
+     Local cross-encoder implementation using SentenceTransformers.
+@@ -274,6 +420,7 @@
+     # Shared executor across all instances (one model loaded anyway)
+     _executor: ThreadPoolExecutor | None = None
+     _max_concurrent: int = 4  # Limit concurrent CPU-bound reranking calls
++    _batch_pool: ThreadPoolExecutor | None = None
+ 
+     def __init__(
+         self,
+@@ -417,6 +564,31 @@
+             align_local_model_weights(self._model.model, label=f"Reranker[{self.model_name}]")
+ 
+             self._device_type = resolve_model_device_type(self._model)
++            if self.model_name == "hindsight-ai/hs-rerank-1" and self._device_type == "cpu":
++                from copy import copy
++                from transformers.modeling_utils import AttentionInterface
++
++                classifier = self._model.model
++                if classifier.config._attn_implementation == "sdpa":
++                    AttentionInterface.register("a1_window_sdpa", _window_sdpa)
++                    for layer in classifier.model.layers:
++                        if layer.attention_type == "sliding_attention":
++                            # Leave the global attention and mask builder on native SDPA.
++                            layer.attn.config = copy(layer.attn.config)
++                            layer.attn.config._attn_implementation = "a1_window_sdpa"
++                    if not self.fp16:
++                        from . import rope
++
++                        rope.install(classifier, _window_sdpa)
++                        _install_gate(classifier)
++                        _install_cls_tail(classifier)
++                        if self.bucket_batching and self._max_concurrent == 1:
++                            from torch import set_num_threads
++
++                            self._batch_pool = ThreadPoolExecutor(
++                                max_workers=4, thread_name_prefix="rerank-cpu",
++                                initializer=set_num_threads, initargs=(1,),
++                            )
+ 
+             # FP16 inference: convert model weights to half precision. On CUDA it is
+             # faster. It used to be skipped on CPU because it is not faster there, but
+@@ -451,6 +623,43 @@
+         else:
+             logger.info(f"Reranker: local provider initialized (device: {self._device_type}, using existing executor)")
+ 
++    def _distributed_scores(self, pairs, cancelled):
++        """One admitted request, four independent CPU batches and one shared FP32 model."""
++        from concurrent.futures import FIRST_COMPLETED, wait
++        import torch
++
++        @torch.inference_mode()
++        def run(features):
++            # The pinned single-logit cross encoder uses identity activation.
++            return self._model(features)["scores"].reshape(-1).tolist()
++
++        scores = [None] * len(pairs)
++        pending = {}
++        batches = _token_batches(self._model.tokenizer, pairs, self.batch_size, distribute=True)
++        deadline = time.monotonic() + self.timeout if self.timeout > 0 else None
++        try:
++            while True:
++                if cancelled is not None and cancelled.is_set():
++                    raise asyncio.CancelledError()
++                if len(pending) < 4 and (batch := next(batches, None)) is not None:
++                    if deadline is not None and time.monotonic() >= deadline:
++                        raise RerankTimeoutError(scores, self.timeout, self.model_name)
++                    # Keep the mutable tokenizer confined to the caller thread.
++                    features = self._model.preprocess([pairs[i] for i in batch])
++                    pending[self._batch_pool.submit(run, features)] = batch
++                    continue
++                if not pending:
++                    return scores
++                done, _ = wait(pending, return_when=FIRST_COMPLETED)
++                for future in done:
++                    for i, score in zip(pending.pop(future), future.result(), strict=True):
++                        scores[i] = float(score)
++        finally:
++            if pending:
++                for future in pending:
++                    future.cancel()
++                wait(pending)
++
+     def _predict_sync(self, pairs: list[tuple[str, str]], cancelled: threading.Event | None = None) -> list[float]:
+         """Synchronous prediction wrapper for thread pool execution.
+ 
+@@ -466,12 +675,17 @@
+         """
+ 
+         try:
+-            order = list(range(len(pairs)))
+-            if self.bucket_batching and len(pairs) > 1:
+-                # Sort pairs by approximate token length to create homogeneous batches.
+-                # This eliminates padding waste — short pairs aren't padded to the length
+-                # of the longest pair in the batch. Quality-identical by construction.
+-                order.sort(key=lambda i: len(pairs[i][0]) + len(pairs[i][1]))
++            if not pairs:
++                return []
++            if self._batch_pool is not None and len(pairs) > 1:
++                return self._distributed_scores(pairs, cancelled)
++            if self.bucket_batching and len(pairs) > 1 and self.model_name == "hindsight-ai/hs-rerank-1":
++                batches = _token_batches(self._model.tokenizer, pairs, self.batch_size)
++            else:
++                order = list(range(len(pairs)))
++                if self.bucket_batching:
++                    order.sort(key=lambda i: len(pairs[i][0]) + len(pairs[i][1]))
++                batches = (order[i:i + self.batch_size] for i in range(0, len(order), self.batch_size))
+ 
+             scores: list[float | None] = [None] * len(pairs)
+             # ponytail: the deadline is checked between batches, so one pathological
+@@ -479,19 +693,18 @@
+             # cutting mid-batch would mean reaching inside the model's forward pass.
+             deadline = time.monotonic() + self.timeout if self.timeout > 0 else None
+ 
+-            for start in range(0, len(order), self.batch_size):
++            for batch in batches:
+                 if cancelled is not None and cancelled.is_set():
+                     raise asyncio.CancelledError()
+                 if deadline is not None and time.monotonic() >= deadline:
+                     raise RerankTimeoutError(scores, self.timeout, self.model_name)
+-                batch = order[start : start + self.batch_size]
+                 batch_pairs = [pairs[i] for i in batch]
+                 batch_scores = self._model.predict(batch_pairs, batch_size=self.batch_size, show_progress_bar=False)
+                 batch_scores = batch_scores.tolist() if hasattr(batch_scores, "tolist") else list(batch_scores)
+-                for i, score in zip(batch, batch_scores):
++                for i, score in zip(batch, batch_scores, strict=True):
+                     scores[i] = float(score)
+ 
+-            return [0.0 if score is None else score for score in scores]
++            return cast(list[float], scores)
+         finally:
+             release_local_inference_memory(self._device_type)
+ 

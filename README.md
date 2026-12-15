@@ -1,0 +1,58 @@
+# Hindsight A1
+
+在四核 Arm CPU 上为 [Hindsight](https://github.com/hindsightai/hindsight/tree/v1.3.2) 做全文重排。保留原检索、融合顺序和 `hs-rerank-1` 模型，把 FP32 计算集中在可能改变交付结果的候选上。
+
+**当前是隔离环境中的 recall 组件，不是 Hindsight 的完整替代服务。** 只支持一个受信任的本地调用方和一个专用 bank。没有多租户鉴权、写入服务或线上迁移能力。
+
+## 一次请求如何处理
+
+1. 上游按原规则检索，`mid` 上限为 200。固定负载接口不足 200 条就拒绝；不降低阈值补数，超出模型窗口不截断。
+2. **V3** 用 Arm SDOT 做部分投影的 INT8 计算，对全部候选打分。按综合排序和 1024 token 预算装箱，复核前 16 名、可见项和有竞争力的候选；换序或补位后再检查。
+3. 首轮最多复核 48 条，后续共享 16 条余量，最多四轮。超限或分数不可信时，按原批形整批回到 **V1**（同模型的 opt228 FP32 实现）。排队、复核和回退共用服务端 60 秒时限，客户端另须限制总用时。
+4. 返回前复验 bank 授权、记录与来源链版本、实际交付顺序和正文。只返回预算内的 `id`、`text`、`type`。`x-a1-route`、`x-a1-scored`、`x-a1-fallback` 标明路线、打分数与回退原因。
+
+量化可能改变排序。复核不是数学等价保证，V1 也不是真值。本仓不以历史局部计时承诺端到端加速，也不判断相互矛盾的记忆哪条仍然有效。
+
+## 从源码开始
+
+Windows、Linux 都可在仓库根目录用 **Python 3.11+** 离线执行，无需模型、数据库或第三方包：
+
+```sh
+python -B -m unittest discover -s tests
+python -B runtime/candidate.py --help
+```
+
+这些测试覆盖复核补位、回退、批次顺序、超时和取消，不执行神经网络。[复核控制](runtime/review_control.py)与[四核调度](runtime/batching.py)可独立阅读；[模型适配](runtime/precision.py)和[原生内核](runtime/dot.c)只面向下述目标环境。
+
+### 目标机集成
+
+Linux AArch64，Neoverse N1、ASIMDDP、四核。使用 rootless Podman、GCC/OpenMP、GNU patch 和 coreutils。在专用构建环境中预置 [Containerfile](baseline/Containerfile) 指定的基础镜像，然后执行：
+
+```sh
+sh baseline/build.sh
+gcc -O3 -mcpu=neoverse-n1 -fPIC -shared runtime/dot.c -o runtime/dot.so -lm
+```
+
+脚本离线提取上游文件，校验补丁前后摘要，编译 NEON 辅助库并构建 `localhost/hindsight-api:1.3.2-a1-opt228`，拒绝覆盖同名镜像。镜像提供基础 Python 环境，不包含本仓的 `runtime/`；将该目录连同本机编译的 `dot.so` 只读挂入容器。不要直接运行镜像的默认服务。
+
+- 只在无外网、仅有 `lo` 的私有网络命名空间运行。提前准备同一回环内的独立 PostgreSQL/pgvector、已迁移的专用 bank 和离线模型缓存。宿主机回环不是隔离边界。
+- 按上游环境变量设置 `HINDSIGHT_API_DATABASE_URL`（使用回环 IP）、`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`、`HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`、`HINDSIGHT_API_LLM_PROVIDER=none`、`HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`。关闭启动迁移、worker、后台维护任务、审计与 LLM 跟踪；设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`。启动条件见 [candidate.py](runtime/candidate.py)。
+- 受信父进程在命名空间内绑定并监听 `127.0.0.1`，把已打开的描述符传给 `python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"`。`--fd` 不是端口号。纯 FP32 对照使用 `--route fp`，不加载 `dot.so`。启动会实际调用模型自检。
+
+唯一入口为 `POST /v1/default/banks/{bank}/memories/recall`，例如：
+
+```json
+{"query":"哪台设备需要校准？","budget":"mid","max_tokens":1024,"prefer_observations":true,"include":{"entities":null},"trace":false}
+```
+
+## 来源与许可
+
+- [Hindsight v1.3.2](https://github.com/hindsightai/hindsight/blob/v1.3.2/LICENSE) 使用 MIT。保留[原版权与许可声明](baseline/LICENSE.upstream)；[补丁](baseline/changes.patch)修改批调度、末层计算及 Arm 执行路径。
+- 运行时自行准备固定修订的 [hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51)（模型卡标注 MIT）和 [MiniLM 多语嵌入](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42)（模型卡标注 Apache-2.0）。不随源码分发镜像、模型、数据或实验记录。
+- 本项目原创代码采用 [MIT 许可证](LICENSE)。上游代码保留其版权声明；本许可不替代外部模型、镜像和依赖各自的使用条款。
+
+## 维护与版本
+
+`main` 是唯一维护主线。V1、V3 是计算路线，不是发布版本。小改动直接提变更，只有需要持续追踪的缺陷或决策才开 Issue。
+
+`main` 提供开发源码，不代表已通过目标机验收。发布源码版本前，先核对许可、历史、提交身份和文件清单，在干净副本执行离线检查；涉及推理或构建时另用同一提交在目标机核实 V3、FP32 回切和失败路径。获批后才给该提交打 `vX.Y.Z` 注解标签，发布说明列出兼容修订、可验证的变化和已知限制。没有自动上传步骤。发现问题时撤下受影响的分发物，回到上一个已验证版本，不移动旧标签。

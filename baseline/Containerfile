@@ -1,0 +1,4 @@
+FROM ghcr.io/vectorize-io/hindsight-api@sha256:ec2a69f258f2f1049c9834717da8373fe93359582344494f4d0f2b498f0072cd
+ENV MIMALLOC_PURGE_DELAY=3000
+COPY --chmod=644 cross_encoder.py rope.py /app/api/hindsight_api/engine/
+COPY --chmod=755 gate.so rope_native.so /app/api/hindsight_api/engine/
