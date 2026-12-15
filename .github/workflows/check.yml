@@ -23,4 +23,7 @@ jobs:
       - run: python -B -m unittest discover -s tests
       - run: python -B runtime/candidate.py --help
       - if: runner.os == 'Linux'
-        run: sh -n baseline/build.sh
+        run: |
+          sh -n baseline/build.sh
+          bash -n demo.sh
+          bash demo.sh --help

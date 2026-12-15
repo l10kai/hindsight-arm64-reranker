@@ -24,16 +24,38 @@ python -B runtime/candidate.py --help
 
 这些测试覆盖复核补位、回退、批次顺序、超时和取消，不执行神经网络。[复核控制](runtime/review_control.py)与[四核调度](runtime/batching.py)可独立阅读；[模型适配](runtime/precision.py)和[原生内核](runtime/dot.c)只面向下述目标环境。
 
-### 目标机集成
+### 在四核 Arm 上跑通一次召回
 
-Linux AArch64，Neoverse N1、ASIMDDP、四核。使用 rootless Podman、GCC/OpenMP、GNU patch 和 coreutils。在专用构建环境中预置 [Containerfile](baseline/Containerfile) 指定的基础镜像，然后执行：
+需要 Linux AArch64（Neoverse N1、ASIMDDP）、rootless Podman 5、GCC/OpenMP、GNU patch、binutils、coreutils、Bash，以及能容纳两个镜像和模型的磁盘。为演示留出约 10 GiB 可用内存。首次准备需要联网；在专用构建机上安装 [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) 后从仓库根执行：
+
+```bash
+podman pull "$(awk '/^FROM / {print $2}' baseline/Containerfile)"
+podman pull docker.io/pgvector/pgvector@sha256:9bfe4cf3b6d4ee50bf19d3f4f76885f473eb1223e22d367ff110e99f5f90fc13
+export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
+files=(config.json config_sentence_transformers.json sentence_bert_config.json tokenizer_config.json model.safetensors tokenizer.json)
+hf download hindsight-ai/hs-rerank-1 "${files[@]}" --revision 6bc7caf42bfcd5873ed76309cd0785cb1f550f51 --cache-dir "$HF_HOME/hub"
+hf download sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 "${files[@]}" 1_Pooling/config.json modules.json sentencepiece.bpe.model special_tokens_map.json unigram.json --revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 --cache-dir "$HF_HOME/hub"
+```
+
+之后可以断网。首次构建运行 `sh baseline/build.sh`，已有同版可信镜像则跳过。运行演示：
+
+```bash
+bash demo.sh "$HF_HOME"
+```
+
+[演示](demo.sh)只复制并校验所需模型文件，现场编译 SDOT，不挂载原缓存、不开宿主机端口。它在临时空库写入 220 条合成记录，依次启动独立 V3 和 FP32 进程，发送同一条 HTTP 查询。每路须返回 `scored: 200`、不超过 1024 tokens、没有回退，且交付包含预设校准记录。输出 `same_order` 仅供比较，顺序不同不自动判错。退出时移除临时容器、数据库和工作目录，保留预置镜像和模型。单个例子不证明整体质量或性能。
+
+缺少镜像时先核对上面两个镜像摘要；`Unexpected snapshot` 表示模型文件与固定版本不符。可用 `A1_DEMO_IMAGE` 指定自行构建的可信 opt228 镜像，不要使用任意同名镜像。演示不接收外部数据库或自定义语料。
+
+### 接入自己的受信父进程
+
+使用上述 [固定镜像](baseline/Containerfile) 和模型。若要自行管理监听套接字和专用数据库，先单独编译运行目录中的内核：
 
 ```sh
-sh baseline/build.sh
 gcc -O3 -mcpu=neoverse-n1 -fPIC -shared runtime/dot.c -o runtime/dot.so -lm
 ```
 
-脚本离线提取上游文件，校验补丁前后摘要，编译 NEON 辅助库并构建 `localhost/hindsight-api:1.3.2-a1-opt228`，拒绝覆盖同名镜像。镜像提供基础 Python 环境，不包含本仓的 `runtime/`；将该目录连同本机编译的 `dot.so` 只读挂入容器。不要直接运行镜像的默认服务。
+[构建脚本](baseline/build.sh)离线提取上游文件，校验补丁前后摘要，编译 NEON 辅助库并构建 `localhost/hindsight-api:1.3.2-a1-opt228`，拒绝覆盖同名镜像。镜像提供基础 Python 环境，不包含本仓的 `runtime/`；将该目录连同本机编译的 `dot.so` 只读挂入容器。不要直接运行镜像的默认服务。参考[父进程示例](runtime/demo.py)的 `query` 函数传递描述符，不要复用演示的建库流程。
 
 - 只在无外网、仅有 `lo` 的私有网络命名空间运行。提前准备同一回环内的独立 PostgreSQL/pgvector、已迁移的专用 bank 和离线模型缓存。宿主机回环不是隔离边界。
 - 按上游环境变量设置 `HINDSIGHT_API_DATABASE_URL`（使用回环 IP）、`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`、`HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`、`HINDSIGHT_API_LLM_PROVIDER=none`、`HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`。关闭启动迁移、worker、后台维护任务、审计与 LLM 跟踪；设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`。启动条件见 [candidate.py](runtime/candidate.py)。
