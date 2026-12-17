@@ -1,10 +1,12 @@
 import asyncio
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from math import exp
 from threading import Event, Lock
 from time import monotonic
+from types import SimpleNamespace
 
-from runtime.review_control import admitted, request_budget, score_panel, verify_coverage
+from runtime.review_control import BudgetReview, admitted, request_budget, score_panel, verify_coverage
 
 
 class Panel:
@@ -26,6 +28,27 @@ class Panel:
     def review(self, scores, checked, margin):
         order, visible, _ = self.rank(scores)
         return [i for i in dict.fromkeys(order[:16]+visible) if not checked[i]]
+
+
+class SingleSlot(BudgetReview):
+    """Equal-length facts, one budget slot, no recency or retrieval adjustments."""
+    budget = 1024
+    excluded = {0}
+    indices = range(200)
+    candidates = [SimpleNamespace(retrieval=SimpleNamespace(id=i)) for i in indices]
+    texts = ['x' * budget] * 200
+    length = staticmethod(len)
+
+    def _weighted_rows(self, values, *, probabilities, margin=0.):
+        for i, score in enumerate(values):
+            value = score + margin
+            yield SimpleNamespace(id=i, weight=value if probabilities else 1 / (1 + exp(-value)))
+
+    def rank(self, scores):
+        rows = self._weighted_rows(scores, probabilities=min(scores) >= 0 and max(scores) <= 1)
+        weights = [row.weight for row in rows]
+        order = sorted(self.indices, key=weights.__getitem__, reverse=True)
+        return order, [next(i for i in order if i not in self.excluded)], weights
 
 
 class Admission(unittest.TestCase):
@@ -103,6 +126,36 @@ class Control(unittest.TestCase):
     @staticmethod
     def scores(mode, items):
         return [-500 if mode == 'fp' and i == 25 else 200-i for i in items]
+
+    def test_shifted_logits_in_unit_interval_keep_competitive_challenger(self):
+        self.plan = SingleSlot()
+        # After +0.30 the range is exactly [0, 1]. Only #16 can beat the
+        # visible .005 logit: sigmoid(.01) wins, but treating .01 as a probability loses.
+        fast = [.70] + [.005] * 15 + [-.29] + [-.30] * 183
+
+        def predict(mode, items):
+            return [.009 if mode == 'fp' and i == 16 else fast[i] for i in items]
+
+        result = self.invoke(predict)
+        order, visible, _ = self.plan.rank(result.scores)
+        self.assertEqual(visible, [16])
+        self.assertEqual(self.calls, [('v3', 200), ('fp', 17)])
+        verify_coverage(result, order, visible)
+
+    def test_ambiguous_scale_before_or_after_review_replays_full_panel(self):
+        for first, rounds in [(1., 0), (1.01, 1)]:
+            with self.subTest(first=first):
+                self.calls.clear()
+                fast = [first] + [1.] * 20 + [0.] * 179
+
+                def predict(mode, items):
+                    return fast if mode == 'v3' else [i / 200 for i in items]
+
+                result = self.invoke(predict)
+                self.assertEqual((result.reason, result.rounds), ('ambiguous_scale', rounds))
+                self.assertEqual(self.calls[-1], ('fp', 200))
+                self.assertEqual(result.scores, [i / 200 for i in range(200)])
+                self.assertEqual(result.fast, fast)
 
     def test_final_refill_checked_not_just_the_pre_filter_prefix(self):
         result = self.invoke(self.scores)

@@ -24,7 +24,14 @@ def check_settings(cfg):
         raise RuntimeError('requires isolated local-only recall configuration')
 
 
+def check_threads():
+    # Each of the four batch workers owns one core. Check before loading native libraries.
+    if os.environ.get('OMP_NUM_THREADS') != '1' or os.environ.get('OPENBLAS_NUM_THREADS') != '1':
+        raise SystemExit('requires OMP_NUM_THREADS=1 and OPENBLAS_NUM_THREADS=1')
+
+
 async def start(bank, route, fd):
+    check_threads()
     import uvicorn
     from hindsight_api.config import get_config
     from precision import Dot

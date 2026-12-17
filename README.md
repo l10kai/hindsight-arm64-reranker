@@ -9,6 +9,7 @@
 1. 上游按原规则检索，`mid` 上限为 200。固定负载接口不足 200 条就拒绝；不降低阈值补数，超出模型窗口不截断。
 2. **V3** 用 Arm SDOT 做部分投影的 INT8 计算，对全部候选打分。按综合排序和 1024 token 预算装箱，复核前 16 名、可见项和有竞争力的候选；换序或补位后再检查。
 3. 首轮最多复核 48 条，后续共享 16 条余量，最多四轮。超限或分数不可信时，按原批形整批回到 **V1**（同模型的 opt228 FP32 实现）。排队、复核和回退共用服务端 60 秒时限，客户端另须限制总用时。
+   若初始快算或某轮复核回填后的全部分数都在 `[0, 1]` 内，无法区分原始分数与概率，整批回退并标记 `ambiguous_scale`。估算竞争候选的上界时，始终在原始分数上加余量后再转换为概率。
 4. 返回前复验 bank 授权、记录与来源链版本、实际交付顺序和正文。只返回预算内的 `id`、`text`、`type`。`x-a1-route`、`x-a1-scored`、`x-a1-fallback` 标明路线、打分数与回退原因。
 
 量化可能改变排序。复核不是数学等价保证，V1 也不是真值。本仓不以历史局部计时承诺端到端加速，也不判断相互矛盾的记忆哪条仍然有效。
@@ -59,6 +60,7 @@ gcc -O3 -mcpu=neoverse-n1 -fPIC -shared runtime/dot.c -o runtime/dot.so -lm
 
 - 只在无外网、仅有 `lo` 的私有网络命名空间运行。提前准备同一回环内的独立 PostgreSQL/pgvector、已迁移的专用 bank 和离线模型缓存。宿主机回环不是隔离边界。
 - 按上游环境变量设置 `HINDSIGHT_API_DATABASE_URL`（使用回环 IP）、`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`、`HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`、`HINDSIGHT_API_LLM_PROVIDER=none`、`HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`。关闭启动迁移、worker、后台维护任务、审计与 LLM 跟踪；设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`。启动条件见 [candidate.py](runtime/candidate.py)。
+- 在启动 Python 前设置 `OMP_NUM_THREADS=1` 和 `OPENBLAS_NUM_THREADS=1`，避免四个批处理线程各自再开启多线程计算。V3 和 FP32 都要求这两项，缺失或值不是 `1` 时拒绝启动。
 - 受信父进程在命名空间内绑定并监听 `127.0.0.1`，把已打开的描述符传给 `python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"`。`--fd` 不是端口号。纯 FP32 对照使用 `--route fp`，不加载 `dot.so`。启动会实际调用模型自检。
 
 唯一入口为 `POST /v1/default/banks/{bank}/memories/recall`，例如：

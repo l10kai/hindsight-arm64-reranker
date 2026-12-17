@@ -55,6 +55,32 @@ class Scoring:
     checks: tuple
 
 
+class BudgetReview:
+    """Choose FP32 challengers using the same combined scoring as delivery."""
+
+    def review(self, logits, checked, margin):
+        order, visible, weights = self.rank(logits)
+        proposed = dict.fromkeys(order[:16] + visible)
+        if visible:
+            # The margin is in logit units, even when all shifted values lie in [0, 1].
+            rows = self._weighted_rows(logits, probabilities=False, margin=margin)
+            upper = [0.] * len(logits)
+            for row in rows:
+                upper[self.indices[row.id]] = row.weight
+            remaining = self.budget
+            for accepted in visible:
+                # A skipped fact may fit before an earlier selected fact.
+                for j in order:
+                    if checked[j] or j in proposed or upper[j] < weights[accepted]:
+                        continue
+                    cid = self.candidates[j].retrieval.id
+                    if cid not in self.excluded and self.length(self.texts[cid]) <= remaining:
+                        proposed[j] = None
+                cid = self.candidates[accepted].retrieval.id
+                remaining -= self.length(self.texts[cid])
+        return [i for i in proposed if not checked[i]]
+
+
 def score_panel(pairs, plan, route, predict, *, deadline, event=None, margin=.30,
                 limit=48, refill_allowance=0, clock=monotonic):
     start = clock()
@@ -88,13 +114,14 @@ def score_panel(pairs, plan, route, predict, *, deadline, event=None, margin=.30
     except ArithmeticError:
         return exact('invalid_fast', fast_s=clock()-start)
     fast_s = clock()-start
-    if min(fast) >= 0 and max(fast) <= 1:
-        return exact('ambiguous_scale', fast, fast_s)
     checked = bytearray(len(pairs))
     scores = fast.copy()
     reviewed = 0
     while True:
         active()
+        # FP32 replacements can remove the last score outside the probability range.
+        if min(scores) >= 0 and max(scores) <= 1:
+            return exact('ambiguous_scale', fast, fast_s)
         review = plan.review(scores, checked, margin)
         active()
         if not review:

@@ -4,7 +4,7 @@ import ctypes as C
 import os
 import threading
 from copy import copy
-from review_control import admitted, score_panel
+from review_control import BudgetReview, admitted, score_panel
 from time import monotonic
 
 import numpy as np
@@ -87,7 +87,7 @@ class RoutedPool:
         return self.pool.submit(run)
 
 
-class BudgetPlan:
+class BudgetPlan(BudgetReview):
     """Only for the default mid/1024 observation-preferred, no-threshold recall."""
     def __init__(self, candidates, now, sources, budget=1024):
         self.candidates = candidates
@@ -106,11 +106,12 @@ class BudgetPlan:
             self.lengths[text] = count_tokens(text)
         return self.lengths[text]
 
-    def rank(self, logits):
-        values = np.asarray(logits, dtype=np.float64)
-        if values.shape != (len(self.candidates),) or not np.isfinite(values).all():
-            raise ArithmeticError('incomplete scores')
-        prob = values if values.min() >= 0 and values.max() <= 1 else np.exp(-np.logaddexp(0, -values))
+    def _weighted_rows(self, values, *, probabilities, margin=0.):
+        if margin:
+            values = values + margin
+            if not np.isfinite(values).all():
+                raise ArithmeticError('invalid review bound')
+        prob = values if probabilities else np.exp(-np.logaddexp(0, -values))
         rows = [ScoredResult(candidate=c, cross_encoder_score=float(a),
                              cross_encoder_score_normalized=float(b), weight=float(b))
                 for c, a, b in zip(self.candidates, values, prob, strict=True)]
@@ -121,6 +122,13 @@ class BudgetPlan:
                                recency_decay_linear_window_days=cfg.recency_decay_linear_window_days,
                                recency_decay_halflife_days=cfg.recency_decay_halflife_days,
                                recency_alpha=cfg.recency_alpha)
+        return rows
+
+    def rank(self, logits):
+        values = np.asarray(logits, dtype=np.float64)
+        if values.shape != (len(self.candidates),) or not np.isfinite(values).all():
+            raise ArithmeticError('incomplete scores')
+        rows = self._weighted_rows(values, probabilities=values.min() >= 0 and values.max() <= 1)
         rows.sort(key=lambda x: x.weight, reverse=True)
         order = [self.indices[r.id] for r in rows]
         weights = np.empty_like(values)
@@ -129,24 +137,6 @@ class BudgetPlan:
             fact_ids_ordered=[r.id for r in rows if r.id not in self.excluded],
             text_by_id=self.texts, max_tokens=self.budget, count_tokens=self.length)
         return order, [self.indices[k] for k in selection.ids], weights
-
-    def review(self, logits, checked, margin):
-        order, visible, weights = self.rank(logits)
-        proposed = dict.fromkeys(order[:16] + visible)
-        # A currently skipped fact may fit *before* an earlier selected fact. Compare
-        # each challenger's optimistic weight against those still-feasible positions.
-        _, _, upper = self.rank(logits + margin)
-        remaining = self.budget
-        for accepted in visible:
-            for j in order:
-                if checked[j] or j in proposed or upper[j] < weights[accepted]:
-                    continue
-                cid = self.candidates[j].retrieval.id
-                if cid not in self.excluded and self.length(self.texts[cid]) <= remaining:
-                    proposed[j] = None
-            cid = self.candidates[accepted].retrieval.id
-            remaining -= self.length(self.texts[cid])
-        return [i for i in proposed if not checked[i]]
 
 
 class Precision:
