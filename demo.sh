@@ -1,21 +1,39 @@
 #!/usr/bin/env bash
-# Run from a source checkout with preloaded images and model snapshots.
+# Only --quickstart may fetch dependencies. The recall containers stay offline.
 set -euo pipefail
-if [[ $# != 1 || $1 == --help ]]; then
-  echo 'Usage: bash demo.sh HF_HOME   # disposable V3 and FP32 recall on Linux AArch64'
+if [[ $# != 1 || $1 == --help || ( $1 == -* && $1 != --quickstart ) ]]; then
+  echo 'Usage: bash demo.sh --quickstart   # download, build and run on Linux AArch64'
+  echo '       bash demo.sh HF_HOME        # offline run with preloaded images and models'
   [[ ${1:-} == --help && $# == 1 ]] && exit 0
   exit 2
 fi
 [[ $EUID != 0 && $(uname -m) == aarch64 ]] && grep -qw asimddp /proc/cpuinfo || {
   echo 'Requires non-root Linux AArch64 with ASIMDDP' >&2; exit 2;
 }
-cache=$(realpath -- "$1")
-cd "$(dirname "$0")"
+mode=$1
 api=${A1_DEMO_IMAGE:-localhost/hindsight-api:1.3.2-a1-opt228}
+if [[ $mode == --quickstart ]]; then
+  [[ $api =~ ^localhost/hindsight-api:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || {
+    echo 'Quick start requires a local image name: localhost/hindsight-api:TAG' >&2; exit 2;
+  }
+  command -v hf >/dev/null || { echo 'Install the Hugging Face CLI (hf) first' >&2; exit 2; }
+  cache=$(realpath -m -- "${HF_HOME:-$HOME/.cache/huggingface}")
+else
+  cache=$(realpath -- "$1")
+fi
+cd "$(dirname "$0")"
 pg=docker.io/pgvector/pgvector@sha256:9bfe4cf3b6d4ee50bf19d3f4f76885f473eb1223e22d367ff110e99f5f90fc13
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]]
-api=$(podman image inspect --format '{{.Id}}' "$api")
-pg=$(podman image inspect --format '{{.Id}}' "$pg")
+if [[ $mode == --quickstart ]]; then
+  if podman image exists "$api"; then
+    echo 'Image already exists. If trusted, rerun offline with: bash demo.sh "${HF_HOME:-$HOME/.cache/huggingface}"' >&2
+    exit 2
+  else
+    [[ $? == 1 ]] || exit 1
+  fi
+  podman pull "$(awk '/^FROM / {print $2}' baseline/Containerfile)"
+  podman pull "$pg"
+fi
 umask 077
 work=$(mktemp -d)
 db=''
@@ -34,19 +52,27 @@ objdump -d "$work/dot.so" | awk '/[[:space:]]sdot[[:space:]]/ { n++ } END { if(!
 
 # Only dereference the pinned files, never mount a home directory or hub token.
 snapshot() {
-  local model=$1 revision=$2 digest=$3
+  local repo=$1 model=${1/\//--} revision=$2 digest=$3
   shift 3
   local src="$cache/hub/models--$model/snapshots/$revision" dst="$work/cache/hub/models--$model"
   local files=(config.json config_sentence_transformers.json sentence_bert_config.json tokenizer_config.json model.safetensors tokenizer.json "$@")
   mkdir -p "$dst/refs" "$dst/snapshots/$revision"
   printf %s "$revision" > "$dst/refs/main"
+  if [[ $mode == --quickstart ]]; then
+    hf download "$repo" "${files[@]}" --revision "$revision" --cache-dir "$cache/hub"
+  fi
   podman unshare bash -ec 'cd "$1"; out=$2; shift 2; cp -L --parents -- "$@" "$out"' bash "$src" "$dst/snapshots/$revision" "${files[@]}"
   if [[ $(cd "$dst/snapshots/$revision" && podman unshare sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1) != "$digest" ]]; then
     echo "Unexpected snapshot: $model" >&2; exit 1
   fi
 }
-snapshot hindsight-ai--hs-rerank-1 6bc7caf42bfcd5873ed76309cd0785cb1f550f51 fe4a6f40dd27357b478288c748da9ee35b21405351487701ede42fdf68ae56cd
-snapshot sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2 e8f8c211226b894fcb81acc59f3b34ba3efd5f42 66b57cfdc912adfef8dcb6e1c46754ed7ae170d959482ea0febb1d1db6c24a76 1_Pooling/config.json modules.json sentencepiece.bpe.model special_tokens_map.json unigram.json
+snapshot hindsight-ai/hs-rerank-1 6bc7caf42bfcd5873ed76309cd0785cb1f550f51 fe4a6f40dd27357b478288c748da9ee35b21405351487701ede42fdf68ae56cd
+snapshot sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 e8f8c211226b894fcb81acc59f3b34ba3efd5f42 66b57cfdc912adfef8dcb6e1c46754ed7ae170d959482ea0febb1d1db6c24a76 1_Pooling/config.json modules.json sentencepiece.bpe.model special_tokens_map.json unigram.json
+if [[ $mode == --quickstart ]]; then
+  A1_BUILD_IMAGE="$api" sh baseline/build.sh
+fi
+api=$(podman image inspect --format '{{.Id}}' "$api")
+pg=$(podman image inspect --format '{{.Id}}' "$pg")
 podman unshare chown -R 1000:1000 "$work"
 common=(--pull=never --cap-drop=ALL --security-opt=no-new-privileges --log-driver=none --pids-limit=512)
 db=$(podman run -d "${common[@]}" --network=none --timeout=600 --user 999:999 \

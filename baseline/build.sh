@@ -12,6 +12,7 @@ podman run --rm --pull=never --network=none --entrypoint cat "$base" \
 printf '%s  %s\n' 674a829d4a97eb0d6102eac6f80d560250897bedd47b032ba031a238ea0ff3c7 "$work/cross_encoder.py" | sha256sum -c -
 tag=localhost/hindsight-api:1.3.2-a1-opt228
 if [ "$#" -eq 0 ]; then
+  tag=${A1_BUILD_IMAGE:-$tag}
   patch --batch --fuzz=0 -p1 -d "$work" < changes.patch
 else
   # On a minimal N1 host without patch(1), accept the controller's patched

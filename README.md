@@ -1,109 +1,186 @@
-# Hindsight ARM64 Reranker
+<h1 align="center">Hindsight ARM64 Reranker</h1>
 
-English · [简体中文](README.zh-CN.md)
+<p align="center">
+  <strong>Accelerate Hindsight’s <code>hs-rerank-1</code> memory reranker on CPU-only ARM64 servers.</strong><br>
+  Arm INT8 inference, the original model, all 200 candidates scored in full. No GPU required.
+</p>
 
-Self-hosting [Hindsight](https://github.com/hindsightai/hindsight/tree/v1.3.2) for agent memory on a small CPU-only server? A single `recall` request can take several seconds. **Reranking took most of that time on our four-core Arm server**: 9.21 seconds out of 9.46 for one long query.
+<p align="center">
+  <img src="assets/reranking.svg" width="760" alt="Mean reranking time: 3.77 seconds, down 36.0% from optimized FP32 and 11.6% from oneDNN INT8.">
+  <br><sub>4-core Ampere A1 · Mean reranking time over 26 development queries · Excludes retrieval and network time</sub>
+</p>
 
-Retrieval finds candidate memories. The `hs-rerank-1` cross-encoder then scores the query together with the full text of each candidate. In the examples below, the model processes all 200 pairs even though only a fraction fit in the response. A longer query adds work to every pair.
+<p align="center">
+  <strong><a href="#quick-start">Quick start</a> · <a href="#performance">Results</a> · <a href="#how-it-works">How it works</a> · <a href="#custom-integration">API</a> · <a href="README.zh-CN.md">中文</a></strong>
+</p>
 
-| Query length | Full FP32 recall | Time spent reranking in FP32 | V3 recall | Reduction in total time |
-|---|---:|---:|---:|---:|
-| Short · 19 tokens | 2.55 s | 2.43 s (95.2%) | 1.68 s | 34.0% |
-| Long · 222 tokens | 9.46 s | 9.21 s (97.4%) | 5.45 s | 42.4% |
+## Performance
 
-**This project accelerates the same reranker without shrinking the candidate set or truncating text.** V3 uses Arm INT8 dot products (SDOT) for selected projections, then rechecks candidates that could affect the response in FP32. Only 31 and 28 candidates needed a second pass in these examples. Both responses contained the same memories in the same order as full FP32.
+**Where does the time go when an agent recalls a memory?** On our four-core [Hindsight](https://github.com/hindsightai/hindsight/tree/v1.3.2) server, one long query took **9.46 seconds**. Reranking accounted for **9.21 seconds**. After retrieval, the cross-encoder reads the query alongside each candidate’s full text. A longer query adds work to every pair.
 
-**How to read these numbers:** Historical development measurements on a four-core Oracle Cloud Ampere A1. We ran one paired comparison per synthetic query after warm-up, with identical inputs within each pair, 200 candidates and a 1,024-token response budget. Total time runs from the local HTTP client sending the request to parsing the response over container loopback. Reranking is part of that total. The baseline is our optimized FP32 implementation (V1 / opt228), not stock Hindsight. Percentages use unrounded timings. These examples are not averages or guarantees of speed or ranking agreement.
+Compared with optimized FP32, our accelerated path (V3) saved about **0.87 seconds** on the short query and **4 seconds** on the long one.
 
-## Where it fits
+| Query | FP32 | V3 | Saved |
+|:--|--:|--:|--:|
+| 19 tokens | 2.55 s | **1.68 s** | **34.0%** |
+| 222 tokens | 9.46 s | **5.45 s** | **42.4%** |
 
-This is an independent, recall-only component for Hindsight v1.3.2 on four-core Linux ARM64 (Neoverse N1 with ASIMDDP). **It does not replace the full Hindsight server.** It supports one trusted local caller and one dedicated bank in an isolated environment. It provides no multi-tenant authentication, write service or live migration.
+Both pairs returned the same memories in the same order. These are **whole-request times**. The graphic above measures **reranking only** on a different set of queries.
 
-- Have a compatible server? [Compare V3 and FP32 on Arm](#run-a-recall-on-four-arm-cores).
-- No Arm server? [Run the offline tests](#start-from-source) on Windows or Linux.
+<details>
+<summary><strong>Method, configurations and limitations</strong></summary>
 
-## How a request works
+Both comparisons use historical measurements on a four-core Oracle Cloud Ampere A1. Each run scored 200 full-text candidates with a 1,024-token response budget. The FP32 baseline (V1 / opt228) is already optimized, not a stock Hindsight installation. Reductions use unrounded timings.
 
-1. Keep upstream retrieval and fusion with a `mid` cap of 200. Reject requests with fewer than 200 candidates rather than lowering thresholds. Reject overlong pairs instead of truncating them.
-2. **V3** scores every candidate, combines ranking signals and selects memories within 1,024 tokens. It rechecks the top 16, every selected memory and plausible challengers in FP32, then repeats after reordering or backfilling.
-3. Review up to 48 candidates initially, sharing 16 additional slots across later rounds, with at most four rounds total. If a limit is exceeded or scores are unreliable, **V1** recomputes all 200 in FP32 using the original batch shapes. Queuing, review and fallback share a 60-second server deadline. The client must enforce its own total timeout.
-   If all scores fall in `[0, 1]` initially or after a review round, the scale is ambiguous. The worker falls back with `ambiguous_scale`. For challenger bounds it always adds the margin to raw logits before converting to probabilities.
-4. Before responding, recheck bank access, record and source-chain versions, result order and text. Return only `id`, `text` and `type` within budget. The headers `x-a1-route`, `x-a1-scored` and `x-a1-fallback` report the route, candidate count and fallback reason.
+- **Graphic: one model, three CPU configurations.** The same 26 fixed candidate sets were scored with full FP32, PyTorch oneDNN dynamic INT8 and this project’s Arm SDOT INT8 (V3). Both INT8 paths include FP32 review. Timing covers scoring, ranking and budget selection, not retrieval, networking or model loading. oneDNN is a comparison, not a runtime option in this repository.
+- **Table: two end-to-end comparisons.** After warm-up, each synthetic query ran once per route with identical inputs. Timing starts when the client sends a request over container loopback and ends after parsing the response. Reranking accounted for 95.2% and 97.4% of FP32 time. V3 rechecked 31 and 28 candidates respectively. These examples are neither averages nor latency guarantees.
+- **Quality.** Quantization can change the ranking. Identical order does not establish correctness, and FP32 cannot determine which of two conflicting memories is current.
 
-Quantization can change the ranking. Review does not guarantee FP32 equivalence, and FP32 rankings are not ground truth. The component does not decide which of two conflicting memories is still valid.
+The 26 queries come from [TimlMemBench](https://github.com/lyirs/TimlMemBench/tree/447b195344a2feaf995176446379e60632831f94) (8), [MIRACL](https://huggingface.co/datasets/miracl/miracl) (8), [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (2) and [T²Ranking](https://huggingface.co/datasets/THUIR/T2Ranking) (8). We constructed the candidate sets; these are not official leaderboard results. [TimlMemBench license: CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-## Start from source
+</details>
 
-Clone the repository:
+## How it works
 
-```sh
-git clone https://github.com/l10kai/hindsight-arm64-reranker.git
-cd hindsight-arm64-reranker
+1. **Keep native retrieval.** Preserve Hindsight’s retrieval and fusion order. The fixed `mid` workload rejects fewer than 200 candidates or inputs exceeding the model window. No padding the pool or truncating text.
+2. **Score every candidate. Recheck the contenders.** The [Arm SDOT kernel](runtime/dot.c) accelerates selected projections with INT8. [FP32 review](runtime/review_control.py) covers the top 16, every memory within budget and candidates that could displace one of them. It repeats after reordering or backfilling.
+3. **Fall back to full precision.** If the score scale is ambiguous or review exceeds its limits, recompute all 200 in FP32 using the original batch shapes. Before delivery, recheck bank access, record and source-chain versions, order and text.
+
+> [!IMPORTANT]
+> This is a **recall-only component for Hindsight v1.3.2**. It supports one trusted local caller and one dedicated bank in an isolated environment. It does not replace the full server or provide writes, multi-tenant authentication or live migration.
+
+## Quick start
+
+**First run: try a real recall on a dedicated ARM64 machine.** Use Linux ARM64 (Neoverse N1 with ASIMDDP), about 10 GiB of available memory, rootless Podman 5, the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) and the build tools below.
+
+<details>
+<summary>Check prerequisites and first-run downloads</summary>
+
+Run as a non-root user. Install Git, Bash, GCC/OpenMP, GNU patch, binutils, coreutils, awk and grep. Allow disk space for both images and models. The Podman check should print `true`.
+
+```bash
+uname -m                         # aarch64
+grep -m1 -w asimddp /proc/cpuinfo
+podman info --format '{{.Host.Security.Rootless}}'
+command -v hf gcc patch objdump
 ```
 
-Run the offline checks on Windows or Linux with **Python 3.11+**. No model, database or third-party packages are needed:
+First-time setup needs network access. The [demo script](demo.sh) pulls digest-pinned Hindsight and pgvector images, downloads only the required files from two pinned model revisions, verifies them and builds opt228 locally. Set `HF_HOME` to override the default `~/.cache/huggingface` cache. The recall containers themselves have no external network access.
+
+</details>
+
+```bash
+git clone https://github.com/l10kai/hindsight-arm64-reranker.git
+cd hindsight-arm64-reranker
+bash demo.sh --quickstart
+```
+
+The script seeds a disposable database with two sets of 220 synthetic memories, then starts V3 and FP32 in sequence to find the same calibration fact. **No database URL or published host port is needed.** On exit, it removes the containers, temporary database and work directory, keeping the images and model cache. No persistent service is installed.
+
+**What does success look like?** All four responses report `scored: 200`, fit within 1,024 tokens and contain the expected record. The final `same_order` compares the two routes for short records and records with inspection notes. If both V3 requests fall back, the script exits with an error. This is a functional check, not a reproduction of the historical timings.
+
+<details>
+<summary><strong>Already have the images and models? Run offline or troubleshoot setup</strong></summary>
+
+```bash
+bash demo.sh "${HF_HOME:-$HOME/.cache/huggingface}"
+```
+
+- `Image already exists`: quick start refuses to overwrite a local image. Use the offline command only if you trust that build. To build alongside it, set `export A1_DEMO_IMAGE=localhost/hindsight-api:demo-v3` to an unused local tag before quick start. Keep the same value for offline runs.
+- `Unexpected snapshot`: check the model revisions and cache path. Do not bypass verification.
+- `fallback: item_limit`: too many candidates needed review, so the worker scored the entire panel again in FP32.
+
+</details>
+
+<details>
+<summary><strong>No ARM64 machine? Run offline checks on Windows or Linux</strong></summary>
+
+Use Python 3.11+ from the repository root. No models, database or third-party packages are required.
 
 ```sh
 python -B -m unittest discover -s tests
 python -B runtime/candidate.py --help
 ```
 
-The tests cover review, backfilling, fallback, batch order, timeouts and cancellation without running a neural network. The [review logic](runtime/review_control.py) and [four-core scheduler](runtime/batching.py) are standalone. The [model adapter](runtime/precision.py) and [native kernel](runtime/dot.c) target the environment below.
+These checks cover review, backfilling, fallback, [batch scheduling](runtime/batching.py), timeouts and cancellation without running a neural network.
 
-### Run a recall on four Arm cores
+</details>
 
-Use Linux AArch64 (Neoverse N1 with ASIMDDP), rootless Podman 5, GCC/OpenMP, GNU patch, binutils, coreutils and Bash. Allow about 10 GiB of available memory and disk space for both images and models. Initial setup needs network access. Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on a dedicated build machine, then run from the repository root:
+## Custom integration
 
-```bash
-podman pull "$(awk '/^FROM / {print $2}' baseline/Containerfile)"
-podman pull docker.io/pgvector/pgvector@sha256:9bfe4cf3b6d4ee50bf19d3f4f76885f473eb1223e22d367ff110e99f5f90fc13
-export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
-files=(config.json config_sentence_transformers.json sentence_bert_config.json tokenizer_config.json model.safetensors tokenizer.json)
-hf download hindsight-ai/hs-rerank-1 "${files[@]}" --revision 6bc7caf42bfcd5873ed76309cd0785cb1f550f51 --cache-dir "$HF_HOME/hub"
-hf download sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 "${files[@]}" 1_Pooling/config.json modules.json sentencepiece.bpe.model special_tokens_map.json unigram.json --revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 --cache-dir "$HF_HOME/hub"
-```
+Use this path only if you manage your own listening socket and dedicated database. Prepare the images and models as above, then follow these steps in order.
 
-You can now disconnect from the network. Run `sh baseline/build.sh` once unless you already have a trusted image of this revision. The demo checks scoring, budget, fallback and result order. It does not reproduce the historical timings above.
+<details>
+<summary><strong>1　Prepare the image, native kernel and isolated network</strong></summary>
 
-```bash
-bash demo.sh "$HF_HOME"
-```
-
-The [demo](demo.sh) copies and verifies only the required model files and compiles the SDOT kernel locally. It neither mounts the original cache nor publishes a host port. It seeds an empty disposable database with two sets of 220 synthetic records, then launches separate V3 and FP32 processes in sequence. Each looks for the same calibration fact in short records (`world`) and records with additional inspection notes (`experience`).
-
-Every response must report `scored: 200`, fit within 1,024 tokens and contain the expected record. `fallback` reports full FP32 replay; `item_limit` means the review cap was exceeded. The demo fails if both V3 requests fall back. `same_order` compares the two routes for each set in the order above, not answer quality. On exit, the demo removes temporary containers, database and work directory but keeps the preloaded images and models.
-
-If an image is missing, check both image digests above. `Unexpected snapshot` means the model files differ from the pinned revision. Set `A1_DEMO_IMAGE` only to a trusted opt228 image you built. The demo does not accept external databases or custom corpora.
-
-### Integrate with a trusted parent process
-
-Use the [pinned image](baseline/Containerfile) and models above. To manage your own listening socket and dedicated database, first compile the runtime kernel:
+Use the [pinned base image](baseline/Containerfile). If you preloaded dependencies manually but have not built opt228, run `sh baseline/build.sh`. The [offline build](baseline/build.sh) checks the upstream file digest before and after patching, compiles the NEON helpers and builds `localhost/hindsight-api:1.3.2-a1-opt228`. It refuses to overwrite an existing image.
 
 ```sh
 gcc -O3 -mcpu=neoverse-n1 -fPIC -shared runtime/dot.c -o runtime/dot.so -lm
 ```
 
-The [offline build](baseline/build.sh) extracts the upstream file, checks its digest before and after patching, compiles the NEON helpers and builds `localhost/hindsight-api:1.3.2-a1-opt228`. It refuses to overwrite an existing image. The image provides the Python environment, not this repository's `runtime/` directory. Mount that directory read-only with your locally compiled `dot.so`. Do not launch the image's default service. See `query` in the [parent process example](runtime/demo.py) for descriptor passing, not database provisioning.
+The image provides the Python environment only. Mount `runtime/` read-only with your locally built `dot.so`. Do not launch the image’s default service.
 
-- Run only in a private network namespace with `lo` and no external network. Provision a separate PostgreSQL/pgvector instance on the same loopback, a migrated dedicated bank and an offline model cache. Host loopback is not an isolation boundary.
-- Set `HINDSIGHT_API_DATABASE_URL` to use a loopback IP, `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`, `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, `HINDSIGHT_API_LLM_PROVIDER=none` and `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`. Disable startup migrations, workers, background maintenance, auditing and LLM tracing. Set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. See [candidate.py](runtime/candidate.py) for startup checks.
-- Set `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` before starting Python to avoid nested parallelism across the four batch workers. Both V3 and FP32 refuse to start if either value is missing or not `1`.
-- The trusted parent binds and listens on `127.0.0.1` inside the namespace, then passes the open descriptor to `python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"`. `--fd` is not a port number. Use `--route fp` for FP32 without loading `dot.so`. Startup runs a real model self-test.
+Use a private network namespace with only `lo` and no external network. Provision a separate PostgreSQL/pgvector instance on that loopback, a migrated dedicated bank and an offline model cache. Host loopback is not an isolation boundary.
 
-The only endpoint is `POST /v1/default/banks/{bank}/memories/recall`. Example request:
+</details>
+
+<details>
+<summary><strong>2　Configure threads, models and database access</strong></summary>
+
+Set these variables before starting Python. Both V3 and FP32 require the two thread counts to be `1` to avoid nested parallelism across the four batch workers.
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export HINDSIGHT_API_EMBEDDINGS_PROVIDER=local
+export HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+export HINDSIGHT_API_LLM_PROVIDER=none
+export HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200
+```
+
+Point `HINDSIGHT_API_DATABASE_URL` at the dedicated database using a loopback IP. Disable startup migrations, workers, background maintenance, auditing and LLM tracing. See the [startup checks](runtime/candidate.py) and [demo container configuration](demo.sh). Do not reuse the demo’s database seeding procedure.
+
+</details>
+
+<details>
+<summary><strong>3　Launch from a trusted parent and call recall</strong></summary>
+
+The parent binds and listens on `127.0.0.1` inside the namespace, then passes the open socket to the child. `--fd` is the inherited descriptor, not a port number. See `query` in the [parent process example](runtime/demo.py).
+
+```sh
+python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"
+```
+
+Use `--route fp` for FP32 without loading `dot.so`. Startup runs a real model self-test. The only endpoint is `POST /v1/default/banks/{bank}/memories/recall`.
 
 ```json
-{"query":"哪台设备需要校准？","budget":"mid","max_tokens":1024,"prefer_observations":true,"include":{"entities":null},"trace":false}
+{
+  "query": "Which device needs calibration?",
+  "budget": "mid",
+  "max_tokens": 1024,
+  "prefer_observations": true,
+  "include": {"entities": null},
+  "trace": false
+}
 ```
+
+Each result contains only `id`, `text` and `type` within budget. `x-a1-route`, `x-a1-scored` and `x-a1-fallback` report the route, candidate count and fallback reason.
+
+The first review round covers up to 48 candidates. Later rounds share 16 extra slots, with four rounds total. If all scores fall in `[0, 1]` initially or after any round, the worker falls back with `ambiguous_scale`. Challenger bounds add the margin to raw logits before converting to probabilities. Queuing, review and fallback share a 60-second server deadline. Set a separate total timeout on the client.
+
+</details>
 
 ## Sources and licensing
 
-- [Hindsight v1.3.2](https://github.com/hindsightai/hindsight/blob/v1.3.2/LICENSE) is MIT-licensed. We retain the [upstream copyright and license](baseline/LICENSE.upstream). The [patch](baseline/changes.patch) modifies batch scheduling, final-layer computation and Arm execution paths.
-- Supply the pinned [hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51) and [multilingual MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42) models at runtime. Their model cards list MIT and Apache-2.0 respectively. Images, models, data and experiment logs are not distributed with the source.
-- Original code is under the [MIT License](LICENSE). Upstream notices and the terms for third-party models, images and dependencies still apply.
+- Original code uses the [MIT License](LICENSE). [Hindsight v1.3.2](https://github.com/hindsightai/hindsight/blob/v1.3.2/LICENSE) is also MIT-licensed. We retain the [upstream notice](baseline/LICENSE.upstream). The [patch](baseline/changes.patch) modifies batch scheduling, final-layer computation and Arm execution paths.
+- The model cards for [hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51) and [multilingual MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42) list MIT and Apache-2.0 respectively. Images, models, data and experiment logs are not bundled. Third-party terms still apply.
 
-## Maintenance and releases
+<details>
+<summary>Maintenance and releases</summary>
 
-`main` is the only maintained branch. V1 and V3 are compute paths, not release versions. Submit small changes directly; open issues for defects or decisions that need tracking.
+`main` is the only maintained branch. V1 and V3 are compute paths, not releases. Submit small changes directly; open issues for defects or decisions that need tracking.
 
-`main` contains development source, not a guarantee of target-machine validation. Before a source release, review licenses, history, commit identity and file inventory, then run the offline checks on a clean copy. For inference or build changes, verify V3, FP32 fallback and failure paths on the target using the same commit. Only tag an approved commit with an annotated `vX.Y.Z` tag. Release notes must identify compatible revisions, verifiable changes and known limitations. Nothing is uploaded automatically. If a release is faulty, withdraw the affected artifacts and revert to the last verified version without moving existing tags.
+`main` contains development source, not a guarantee of target-machine validation. Before release, review licenses, history, commit identity and file inventory, then run offline checks on a clean copy. For inference or build changes, verify V3, FP32 fallback and failure paths on the target with the same commit. Only tag an approved commit with an annotated `vX.Y.Z` tag. Release notes must identify compatible revisions, verifiable changes and known limitations. Nothing is uploaded automatically. Withdraw faulty artifacts and revert to the last verified version without moving existing tags.
+
+</details>
