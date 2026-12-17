@@ -1,33 +1,58 @@
-# Hindsight A1
+# Hindsight ARM64 Reranker
 
-在四核 Arm CPU 上为 [Hindsight](https://github.com/hindsightai/hindsight/tree/v1.3.2) 做全文重排。保留原检索、融合顺序和 `hs-rerank-1` 模型，把 FP32 计算集中在可能改变交付结果的候选上。
+English · [简体中文](README.zh-CN.md)
 
-**当前是隔离环境中的 recall 组件，不是 Hindsight 的完整替代服务。** 只支持一个受信任的本地调用方和一个专用 bank。没有多租户鉴权、写入服务或线上迁移能力。
+Self-hosting [Hindsight](https://github.com/hindsightai/hindsight/tree/v1.3.2) for agent memory on a small CPU-only server? A single `recall` request can take several seconds. **Reranking took most of that time on our four-core Arm server**: 9.21 seconds out of 9.46 for one long query.
 
-## 一次请求如何处理
+Retrieval finds candidate memories. The `hs-rerank-1` cross-encoder then scores the query together with the full text of each candidate. In the examples below, the model processes all 200 pairs even though only a fraction fit in the response. A longer query adds work to every pair.
 
-1. 上游按原规则检索，`mid` 上限为 200。固定负载接口不足 200 条就拒绝；不降低阈值补数，超出模型窗口不截断。
-2. **V3** 用 Arm SDOT 做部分投影的 INT8 计算，对全部候选打分。按综合排序和 1024 token 预算装箱，复核前 16 名、可见项和有竞争力的候选；换序或补位后再检查。
-3. 首轮最多复核 48 条，后续共享 16 条余量，最多四轮。超限或分数不可信时，按原批形整批回到 **V1**（同模型的 opt228 FP32 实现）。排队、复核和回退共用服务端 60 秒时限，客户端另须限制总用时。
-   若初始快算或某轮复核回填后的全部分数都在 `[0, 1]` 内，无法区分原始分数与概率，整批回退并标记 `ambiguous_scale`。估算竞争候选的上界时，始终在原始分数上加余量后再转换为概率。
-4. 返回前复验 bank 授权、记录与来源链版本、实际交付顺序和正文。只返回预算内的 `id`、`text`、`type`。`x-a1-route`、`x-a1-scored`、`x-a1-fallback` 标明路线、打分数与回退原因。
+| Query length | Full FP32 recall | Time spent reranking in FP32 | V3 recall | Reduction in total time |
+|---|---:|---:|---:|---:|
+| Short · 19 tokens | 2.55 s | 2.43 s (95.2%) | 1.68 s | 34.0% |
+| Long · 222 tokens | 9.46 s | 9.21 s (97.4%) | 5.45 s | 42.4% |
 
-量化可能改变排序。复核不是数学等价保证，V1 也不是真值。本仓不以历史局部计时承诺端到端加速，也不判断相互矛盾的记忆哪条仍然有效。
+**This project accelerates the same reranker without shrinking the candidate set or truncating text.** V3 uses Arm INT8 dot products (SDOT) for selected projections, then rechecks candidates that could affect the response in FP32. Only 31 and 28 candidates needed a second pass in these examples. Both responses contained the same memories in the same order as full FP32.
 
-## 从源码开始
+**How to read these numbers:** Historical development measurements on a four-core Oracle Cloud Ampere A1. We ran one paired comparison per synthetic query after warm-up, with identical inputs within each pair, 200 candidates and a 1,024-token response budget. Total time runs from the local HTTP client sending the request to parsing the response over container loopback. Reranking is part of that total. The baseline is our optimized FP32 implementation (V1 / opt228), not stock Hindsight. Percentages use unrounded timings. These examples are not averages or guarantees of speed or ranking agreement.
 
-Windows、Linux 都可在仓库根目录用 **Python 3.11+** 离线执行，无需模型、数据库或第三方包：
+## Where it fits
+
+This is an independent, recall-only component for Hindsight v1.3.2 on four-core Linux ARM64 (Neoverse N1 with ASIMDDP). **It does not replace the full Hindsight server.** It supports one trusted local caller and one dedicated bank in an isolated environment. It provides no multi-tenant authentication, write service or live migration.
+
+- Have a compatible server? [Compare V3 and FP32 on Arm](#run-a-recall-on-four-arm-cores).
+- No Arm server? [Run the offline tests](#start-from-source) on Windows or Linux.
+
+## How a request works
+
+1. Keep upstream retrieval and fusion with a `mid` cap of 200. Reject requests with fewer than 200 candidates rather than lowering thresholds. Reject overlong pairs instead of truncating them.
+2. **V3** scores every candidate, combines ranking signals and selects memories within 1,024 tokens. It rechecks the top 16, every selected memory and plausible challengers in FP32, then repeats after reordering or backfilling.
+3. Review up to 48 candidates initially, sharing 16 additional slots across later rounds, with at most four rounds total. If a limit is exceeded or scores are unreliable, **V1** recomputes all 200 in FP32 using the original batch shapes. Queuing, review and fallback share a 60-second server deadline. The client must enforce its own total timeout.
+   If all scores fall in `[0, 1]` initially or after a review round, the scale is ambiguous. The worker falls back with `ambiguous_scale`. For challenger bounds it always adds the margin to raw logits before converting to probabilities.
+4. Before responding, recheck bank access, record and source-chain versions, result order and text. Return only `id`, `text` and `type` within budget. The headers `x-a1-route`, `x-a1-scored` and `x-a1-fallback` report the route, candidate count and fallback reason.
+
+Quantization can change the ranking. Review does not guarantee FP32 equivalence, and FP32 rankings are not ground truth. The component does not decide which of two conflicting memories is still valid.
+
+## Start from source
+
+Clone the repository:
+
+```sh
+git clone https://github.com/l10kai/hindsight-arm64-reranker.git
+cd hindsight-arm64-reranker
+```
+
+Run the offline checks on Windows or Linux with **Python 3.11+**. No model, database or third-party packages are needed:
 
 ```sh
 python -B -m unittest discover -s tests
 python -B runtime/candidate.py --help
 ```
 
-这些测试覆盖复核补位、回退、批次顺序、超时和取消，不执行神经网络。[复核控制](runtime/review_control.py)与[四核调度](runtime/batching.py)可独立阅读；[模型适配](runtime/precision.py)和[原生内核](runtime/dot.c)只面向下述目标环境。
+The tests cover review, backfilling, fallback, batch order, timeouts and cancellation without running a neural network. The [review logic](runtime/review_control.py) and [four-core scheduler](runtime/batching.py) are standalone. The [model adapter](runtime/precision.py) and [native kernel](runtime/dot.c) target the environment below.
 
-### 在四核 Arm 上跑通一次召回
+### Run a recall on four Arm cores
 
-需要 Linux AArch64（Neoverse N1、ASIMDDP）、rootless Podman 5、GCC/OpenMP、GNU patch、binutils、coreutils、Bash，以及能容纳两个镜像和模型的磁盘。为演示留出约 10 GiB 可用内存。首次准备需要联网；在专用构建机上安装 [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) 后从仓库根执行：
+Use Linux AArch64 (Neoverse N1 with ASIMDDP), rootless Podman 5, GCC/OpenMP, GNU patch, binutils, coreutils and Bash. Allow about 10 GiB of available memory and disk space for both images and models. Initial setup needs network access. Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) on a dedicated build machine, then run from the repository root:
 
 ```bash
 podman pull "$(awk '/^FROM / {print $2}' baseline/Containerfile)"
@@ -38,45 +63,47 @@ hf download hindsight-ai/hs-rerank-1 "${files[@]}" --revision 6bc7caf42bfcd5873e
 hf download sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 "${files[@]}" 1_Pooling/config.json modules.json sentencepiece.bpe.model special_tokens_map.json unigram.json --revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 --cache-dir "$HF_HOME/hub"
 ```
 
-之后可以断网。首次构建运行 `sh baseline/build.sh`，已有同版可信镜像则跳过。运行演示：
+You can now disconnect from the network. Run `sh baseline/build.sh` once unless you already have a trusted image of this revision. The demo checks scoring, budget, fallback and result order. It does not reproduce the historical timings above.
 
 ```bash
 bash demo.sh "$HF_HOME"
 ```
 
-[演示](demo.sh)只复制并校验所需模型文件，现场编译 SDOT，不挂载原缓存、不开宿主机端口。它在临时空库写入两组各 220 条合成记录，依次启动独立 V3 和 FP32 进程，分别在简短条目（`world`）和带巡检说明的条目（`experience`）中查找同一条校准信息。每次须返回 `scored: 200`、不超过 1024 tokens，且交付包含预设记录。`fallback` 表示是否整批回退，`item_limit` 表示复核条数超限；若两次 V3 都回退，演示失败。`same_order` 按上述两组顺序列出两路交付是否同序，不自动判定质量。退出时移除临时容器、数据库和工作目录，保留预置镜像和模型。单个例子不证明整体质量或性能。
+The [demo](demo.sh) copies and verifies only the required model files and compiles the SDOT kernel locally. It neither mounts the original cache nor publishes a host port. It seeds an empty disposable database with two sets of 220 synthetic records, then launches separate V3 and FP32 processes in sequence. Each looks for the same calibration fact in short records (`world`) and records with additional inspection notes (`experience`).
 
-缺少镜像时先核对上面两个镜像摘要；`Unexpected snapshot` 表示模型文件与固定版本不符。可用 `A1_DEMO_IMAGE` 指定自行构建的可信 opt228 镜像，不要使用任意同名镜像。演示不接收外部数据库或自定义语料。
+Every response must report `scored: 200`, fit within 1,024 tokens and contain the expected record. `fallback` reports full FP32 replay; `item_limit` means the review cap was exceeded. The demo fails if both V3 requests fall back. `same_order` compares the two routes for each set in the order above, not answer quality. On exit, the demo removes temporary containers, database and work directory but keeps the preloaded images and models.
 
-### 接入自己的受信父进程
+If an image is missing, check both image digests above. `Unexpected snapshot` means the model files differ from the pinned revision. Set `A1_DEMO_IMAGE` only to a trusted opt228 image you built. The demo does not accept external databases or custom corpora.
 
-使用上述 [固定镜像](baseline/Containerfile) 和模型。若要自行管理监听套接字和专用数据库，先单独编译运行目录中的内核：
+### Integrate with a trusted parent process
+
+Use the [pinned image](baseline/Containerfile) and models above. To manage your own listening socket and dedicated database, first compile the runtime kernel:
 
 ```sh
 gcc -O3 -mcpu=neoverse-n1 -fPIC -shared runtime/dot.c -o runtime/dot.so -lm
 ```
 
-[构建脚本](baseline/build.sh)离线提取上游文件，校验补丁前后摘要，编译 NEON 辅助库并构建 `localhost/hindsight-api:1.3.2-a1-opt228`，拒绝覆盖同名镜像。镜像提供基础 Python 环境，不包含本仓的 `runtime/`；将该目录连同本机编译的 `dot.so` 只读挂入容器。不要直接运行镜像的默认服务。参考[父进程示例](runtime/demo.py)的 `query` 函数传递描述符，不要复用演示的建库流程。
+The [offline build](baseline/build.sh) extracts the upstream file, checks its digest before and after patching, compiles the NEON helpers and builds `localhost/hindsight-api:1.3.2-a1-opt228`. It refuses to overwrite an existing image. The image provides the Python environment, not this repository's `runtime/` directory. Mount that directory read-only with your locally compiled `dot.so`. Do not launch the image's default service. See `query` in the [parent process example](runtime/demo.py) for descriptor passing, not database provisioning.
 
-- 只在无外网、仅有 `lo` 的私有网络命名空间运行。提前准备同一回环内的独立 PostgreSQL/pgvector、已迁移的专用 bank 和离线模型缓存。宿主机回环不是隔离边界。
-- 按上游环境变量设置 `HINDSIGHT_API_DATABASE_URL`（使用回环 IP）、`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`、`HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`、`HINDSIGHT_API_LLM_PROVIDER=none`、`HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`。关闭启动迁移、worker、后台维护任务、审计与 LLM 跟踪；设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`。启动条件见 [candidate.py](runtime/candidate.py)。
-- 在启动 Python 前设置 `OMP_NUM_THREADS=1` 和 `OPENBLAS_NUM_THREADS=1`，避免四个批处理线程各自再开启多线程计算。V3 和 FP32 都要求这两项，缺失或值不是 `1` 时拒绝启动。
-- 受信父进程在命名空间内绑定并监听 `127.0.0.1`，把已打开的描述符传给 `python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"`。`--fd` 不是端口号。纯 FP32 对照使用 `--route fp`，不加载 `dot.so`。启动会实际调用模型自检。
+- Run only in a private network namespace with `lo` and no external network. Provision a separate PostgreSQL/pgvector instance on the same loopback, a migrated dedicated bank and an offline model cache. Host loopback is not an isolation boundary.
+- Set `HINDSIGHT_API_DATABASE_URL` to use a loopback IP, `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`, `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, `HINDSIGHT_API_LLM_PROVIDER=none` and `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID=200`. Disable startup migrations, workers, background maintenance, auditing and LLM tracing. Set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. See [candidate.py](runtime/candidate.py) for startup checks.
+- Set `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` before starting Python to avoid nested parallelism across the four batch workers. Both V3 and FP32 refuse to start if either value is missing or not `1`.
+- The trusted parent binds and listens on `127.0.0.1` inside the namespace, then passes the open descriptor to `python -B runtime/candidate.py --bank "$BANK" --route v3 --fd "$FD"`. `--fd` is not a port number. Use `--route fp` for FP32 without loading `dot.so`. Startup runs a real model self-test.
 
-唯一入口为 `POST /v1/default/banks/{bank}/memories/recall`，例如：
+The only endpoint is `POST /v1/default/banks/{bank}/memories/recall`. Example request:
 
 ```json
 {"query":"哪台设备需要校准？","budget":"mid","max_tokens":1024,"prefer_observations":true,"include":{"entities":null},"trace":false}
 ```
 
-## 来源与许可
+## Sources and licensing
 
-- [Hindsight v1.3.2](https://github.com/hindsightai/hindsight/blob/v1.3.2/LICENSE) 使用 MIT。保留[原版权与许可声明](baseline/LICENSE.upstream)；[补丁](baseline/changes.patch)修改批调度、末层计算及 Arm 执行路径。
-- 运行时自行准备固定修订的 [hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51)（模型卡标注 MIT）和 [MiniLM 多语嵌入](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42)（模型卡标注 Apache-2.0）。不随源码分发镜像、模型、数据或实验记录。
-- 本项目原创代码采用 [MIT 许可证](LICENSE)。上游代码保留其版权声明；本许可不替代外部模型、镜像和依赖各自的使用条款。
+- [Hindsight v1.3.2](https://github.com/hindsightai/hindsight/blob/v1.3.2/LICENSE) is MIT-licensed. We retain the [upstream copyright and license](baseline/LICENSE.upstream). The [patch](baseline/changes.patch) modifies batch scheduling, final-layer computation and Arm execution paths.
+- Supply the pinned [hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51) and [multilingual MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42) models at runtime. Their model cards list MIT and Apache-2.0 respectively. Images, models, data and experiment logs are not distributed with the source.
+- Original code is under the [MIT License](LICENSE). Upstream notices and the terms for third-party models, images and dependencies still apply.
 
-## 维护与版本
+## Maintenance and releases
 
-`main` 是唯一维护主线。V1、V3 是计算路线，不是发布版本。小改动直接提变更，只有需要持续追踪的缺陷或决策才开 Issue。
+`main` is the only maintained branch. V1 and V3 are compute paths, not release versions. Submit small changes directly; open issues for defects or decisions that need tracking.
 
-`main` 提供开发源码，不代表已通过目标机验收。发布源码版本前，先核对许可、历史、提交身份和文件清单，在干净副本执行离线检查；涉及推理或构建时另用同一提交在目标机核实 V3、FP32 回切和失败路径。获批后才给该提交打 `vX.Y.Z` 注解标签，发布说明列出兼容修订、可验证的变化和已知限制。没有自动上传步骤。发现问题时撤下受影响的分发物，回到上一个已验证版本，不移动旧标签。
+`main` contains development source, not a guarantee of target-machine validation. Before a source release, review licenses, history, commit identity and file inventory, then run the offline checks on a clean copy. For inference or build changes, verify V3, FP32 fallback and failure paths on the target using the same commit. Only tag an approved commit with an annotated `vX.Y.Z` tag. Release notes must identify compatible revisions, verifiable changes and known limitations. Nothing is uploaded automatically. If a release is faulty, withdraw the affected artifacts and revert to the last verified version without moving existing tags.

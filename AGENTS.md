@@ -1,4 +1,4 @@
-# Hindsight A1
+# Hindsight ARM64 Reranker
 
 从仓库根读 README.md。这里维护 V3 运行代码、FP32 参照、构建补丁和离线测试。产品构建与检查不得依赖外部工作树、个人配置或远程机器。
 
